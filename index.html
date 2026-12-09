@@ -98,7 +98,6 @@ label{display:block;font-weight:600;color:var(--mut);margin:14px 0 6px}
 </head>
 <body>
 <div id="app"><div class="wrap"><p class="brand" style="font-size:40px">Cards Against Ethicality</p><p class="muted">Loading…</p></div></div>
-<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
 <script src="https://unpkg.com/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 const BLACK = [
@@ -212,11 +211,40 @@ const ls = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
   del(k) { try { localStorage.removeItem(k); } catch (e) {} }
 };
-function peerOpts() {
-  if (QS.get('peerhost')) return { host: QS.get('peerhost'), port: +QS.get('peerport') || 9000, path: '/', secure: false, debug: 0, config: { iceServers: [] } };
-  return { debug: 0 };
+/* ---------- relay: MQTT over secure WebSocket (works on any network) ---------- */
+const BROKERS = QS.get('broker') ? QS.get('broker').split(',') : ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+const TP = 'cae2/';
+const hasPeer = () => typeof WebSocket === 'function';
+const te = new TextEncoder(), td = new TextDecoder();
+const cat = (...a) => { let n = 0; a.forEach(x => n += x.length); const o = new Uint8Array(n); let p = 0; a.forEach(x => { o.set(x, p); p += x.length; }); return o; };
+const ms = s => { const b = te.encode(s); return cat(Uint8Array.of(b.length >> 8, b.length & 255), b); };
+const mpkt = (h, body) => { const r = []; let n = body.length; do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; r.push(d); } while (n > 0); return cat(Uint8Array.of(h, ...r), body); };
+function mq(url, cid, h) {
+  const c = { url, up: false, dead: false }; let ws, buf = new Uint8Array(0), pt, ct;
+  try { ws = new WebSocket(url, 'mqtt'); } catch (e) { c.dead = true; setTimeout(() => h.close(c), 0); return c; }
+  ws.binaryType = 'arraybuffer';
+  const raw = b => { if (ws.readyState === 1) ws.send(b); };
+  ct = setTimeout(() => { if (!c.up) { try { ws.close(); } catch (e) {} } }, 8000);
+  ws.onopen = () => raw(mpkt(0x10, cat(ms('MQTT'), Uint8Array.of(4, 2, 0, 30), ms(cid))));
+  ws.onmessage = e => {
+    buf = cat(buf, new Uint8Array(e.data));
+    for (;;) {
+      if (buf.length < 2) return;
+      let n = 0, m = 1, i = 1, b;
+      do { if (i >= buf.length) return; b = buf[i++]; n += (b & 127) * m; m *= 128; } while (b & 128);
+      if (buf.length < i + n) return;
+      const t = buf[0] >> 4, h0 = buf[0], body = buf.subarray(i, i + n);
+      buf = buf.slice(i + n);
+      if (t === 2) { if (body[1] === 0) { c.up = true; clearTimeout(ct); pt = setInterval(() => raw(Uint8Array.of(0xC0, 0)), 20000); h.open(c); } else { try { ws.close(); } catch (e) {} } }
+      else if (t === 3) { const tl = body[0] << 8 | body[1]; const topic = td.decode(body.subarray(2, 2 + tl)); let o = 2 + tl; if ((h0 >> 1) & 3) o += 2; h.msg(topic, td.decode(body.subarray(o))); }
+    }
+  };
+  ws.onclose = ws.onerror = () => { if (c.dead) return; c.dead = true; c.up = false; clearInterval(pt); clearTimeout(ct); h.close(c); };
+  c.sub = t => raw(mpkt(0x82, cat(Uint8Array.of(0, 1), ms(t), Uint8Array.of(0))));
+  c.pub = (t, s, retain) => raw(mpkt(0x30 | (retain ? 1 : 0), cat(ms(t), te.encode(s))));
+  c.end = () => { c.dead = true; c.up = false; clearInterval(pt); clearTimeout(ct); try { raw(Uint8Array.of(0xE0, 0)); ws.close(); } catch (e) {} };
+  return c;
 }
-const hasPeer = () => typeof window.Peer === 'function';
 const joinURL = code => location.origin + location.pathname + location.search + '#' + code;
 const makeCode = () => Array.from({ length: 4 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.floor(Math.random() * 24)]).join('');
 let myToken = ls.get('cae-token');
@@ -283,31 +311,44 @@ function hostStart(resume) {
   Object.values(H.players).forEach(p => p.on = false);
   if (H.deadline) H.deadline = Math.max(H.deadline, Date.now() + 15000);
   history.replaceState(null, '', location.pathname + location.search);
-  openHostPeer(0);
+  H.cn = {}; H.sent = {}; H.hbAt = 0;
+  openHostPeer();
   renderHost();
 }
-function openHostPeer(tries) {
-  const peer = new Peer(PREFIX + H.code, peerOpts());
-  H.peer = peer;
-  peer.on('open', () => { H.online = true; H.err = ''; renderHost(); });
-  peer.on('connection', conn => {
-    conn.on('data', m => onHostMsg(conn, m));
-    conn.on('close', () => {
-      const t = conn._tok;
-      if (t && H.conns[t] === conn) { delete H.conns[t]; if (H.players[t]) H.players[t].on = false; changed(); }
+function openHostPeer() {
+  H.stopped = false; H.nets = [];
+  const start = i => {
+    if (!H || H.stopped) return;
+    H.nets[i] = mq(BROKERS[i], 'h' + Math.random().toString(36).slice(2, 10), {
+      open: c => { c.sub(TP + H.code + '/up'); c.pub(TP + H.code + '/host', 'on', true); H.online = true; H.err = ''; renderHost(); },
+      msg: (t, s) => { let d; try { d = JSON.parse(s); } catch (e) { return; } hostRecv(d); },
+      close: c => { if (!H) return; H.online = H.nets.some(n => n && n.up); renderHost(); setTimeout(() => start(i), 2500); }
     });
-    conn.on('error', () => {});
-  });
-  peer.on('disconnected', () => { H.online = false; renderHost(); setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 1500); });
-  peer.on('error', e => {
-    if (e.type === 'unavailable-id') {
-      peer.destroy();
-      if (tries < 6) { H.err = 'Reclaiming room code…'; setTimeout(() => openHostPeer(tries + 1), 3000); }
-      else H.err = 'That room code is taken. Go back and host a new game.';
-      renderHost();
-    } else if (e.type !== 'peer-unavailable') { H.err = 'Connection trouble (' + e.type + '). Retrying…'; renderHost(); }
-  });
+  };
+  BROKERS.forEach((_, i) => start(i));
 }
+function hostStop() {
+  if (!H) return; H.stopped = true;
+  (H.nets || []).forEach(n => { if (n && n.up) n.pub(TP + H.code + '/host', 'off', true); setTimeout(() => n && n.end(), 300); });
+}
+function hostSend(cid, m) {
+  const s = JSON.stringify(m);
+  (H.nets || []).forEach(n => { if (n && n.up) n.pub(TP + H.code + '/dn/' + cid, s); });
+}
+function hostRecv(d) {
+  if (!H || !d || typeof d.c !== 'string' || d.c.length > 24 || !d.m) return;
+  let conn = H.cn[d.c];
+  if (!conn) { conn = H.cn[d.c] = { cid: d.c, open: true, last: Date.now(), _tok: null, send: m => hostSend(d.c, m), close() { conn.open = false; } }; }
+  conn.last = Date.now();
+  if (!conn.open) {
+    conn.open = true;
+    const t = conn._tok;
+    if (t && H.players[t] && (!H.conns[t] || H.conns[t] === conn)) { H.conns[t] = conn; H.players[t].on = true; H.sent[t] = null; changed(); }
+  }
+  if (!conn._tok && d.m.t !== 'hello') { if (now0() - (conn.nudge || 0) > 2000) { conn.nudge = now0(); hostSend(d.c, { t: 'need' }); } return; }
+  onHostMsg(conn, d.m);
+}
+const now0 = () => Date.now();
 function draw(hand) {
   for (let k = 0; k < 20; k++) {
     if (!H.deck.length) H.deck = shuffle([...WHITE.keys()]);
@@ -326,7 +367,7 @@ function onHostMsg(conn, m) {
     if (!p) { p = H.players[tok] = { name, score: 0, hand: [], sub: null, vote: null, on: true, joined: Date.now() }; refill(p); }
     p.name = name; p.on = true;
     const old = H.conns[tok]; if (old && old !== conn) { old._tok = null; try { old.close(); } catch (e) {} }
-    conn._tok = tok; H.conns[tok] = conn;
+    conn._tok = tok; H.conns[tok] = conn; H.sent[tok] = null;
     changed(); return;
   }
   const p = H.players[conn._tok]; if (!p) return;
@@ -379,12 +420,20 @@ function newGame() {
   H.round = 0; H.phase = 'lobby'; H.blackOrder = shuffle([...BLACK.keys()]); changed();
 }
 function hostTick() {
-  if (!H.deadline || Date.now() < H.deadline) return;
+  const now = Date.now();
+  if (now - H.hbAt > 5000) { H.hbAt = now; (H.nets || []).forEach(n => n && n.up && n.pub(TP + H.code + '/host', 'on', true)); }
+  Object.values(H.cn).forEach(conn => {
+    if (conn.open && now - conn.last > 20000) {
+      conn.open = false; const t = conn._tok;
+      if (t && H.conns[t] === conn) { delete H.conns[t]; if (H.players[t]) H.players[t].on = false; changed(); }
+    }
+  });
+  if (!H.deadline || now < H.deadline) return;
   if (H.phase === 'submit') toVote(); else if (H.phase === 'vote') toReveal();
 }
 const ranked = () => Object.entries(H.players).sort((a, b) => b[1].score - a[1].score || a[1].joined - b[1].joined);
 function save() {
-  const { conns, peer, online, err, bq, lastKey, ...rest } = H;
+  const { conns, peer, online, err, bq, lastKey, nets, cn, sent, stopped, hbAt, ...rest } = H;
   ls.set('cae-host', { ...rest, savedAt: Date.now() });
 }
 function changed() {
@@ -395,15 +444,19 @@ function broadcast() {
   const rank = ranked(), pos = {}; rank.forEach(([t], i) => pos[t] = i + 1);
   const left = H.deadline ? H.deadline - Date.now() : 0;
   const b = H.black != null ? BLACK[H.black] : null;
+  const total = Object.keys(H.players).length, late = H.phase === 'reveal' || H.phase === 'end';
   Object.entries(H.conns).forEach(([t, c]) => {
     const p = H.players[t]; if (!p || !c.open) return;
     const st = {
-      t: 'state', phase: H.phase, round: H.round, total: H.total, left, n: Object.keys(H.players).length,
+      t: 'state', phase: H.phase, round: H.round, total: H.total, n: late ? total : 0,
       name: p.name, score: p.score, rank: pos[t], black: b ? b[0] : null,
       hand: p.hand.map(i => WHITE[i]), sub: p.sub != null ? WHITE[p.sub] : null, vote: p.vote,
       options: H.phase === 'vote' || H.phase === 'reveal' ? H.options.map(o => ({ text: WHITE[o.card], mine: o.card === p.sub, votes: H.phase === 'reveal' ? o.votes : undefined })) : [],
       pts: H.phase === 'reveal' ? p.pts || 0 : 0, lesson: H.phase === 'reveal' && b ? b[1] : null
     };
+    const key = JSON.stringify(st);
+    if (H.sent[t] === key) return;
+    H.sent[t] = key; st.left = left;
     try { c.send(st); } catch (e) {}
   });
 }
@@ -478,7 +531,7 @@ function renderHost() {
   app.innerHTML = `<div class="wrap">${top}${body}</div>`;
   const on = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = f; };
   on('go', startRound); on('skip', toVote); on('reveal', () => toReveal()); on('next', startRound); on('again', newGame);
-  on('quit', () => { ls.del('cae-host'); try { H.peer.destroy(); } catch (e) {} H = null; home(); });
+  on('quit', () => { ls.del('cae-host'); hostStop(); H = null; home(); });
   document.querySelectorAll('[data-rounds]').forEach(el => el.onclick = () => { H.total = +el.dataset.rounds; changed(); });
   const qr = document.getElementById('qr');
   if (qr && typeof qrcode === 'function') { const q = qrcode(0, 'M'); q.addData(joinURL(H.code)); q.make(); qr.innerHTML = q.createSvgTag({ margin: 0, scalable: true }); }
@@ -491,39 +544,56 @@ function joinGame(code, name) {
   if (!hasPeer()) return home('The game engine did not load. Refresh and try again.');
   ls.set('cae-me', { code, name });
   history.replaceState(null, '', location.pathname + location.search + '#' + code);
-  P = { code, name, status: 'connecting', st: null, sel: null, key: '', lastDial: 0 };
-  P.peer = new Peer(peerOpts());
-  P.peer.on('open', () => dial());
-  P.peer.on('error', e => {
-    if (e.type === 'peer-unavailable') P.status = 'nohost';
-    else if (e.type !== 'unavailable-id') P.status = 'offline';
-    renderPlayer();
-  });
-  P.peer.on('disconnected', () => setTimeout(() => { if (P && !P.peer.destroyed) P.peer.reconnect(); }, 1500));
-  renderPlayer();
+  P = { code, name, status: 'connecting', st: null, sel: null, key: '', html: '', cid: 'p' + Math.random().toString(36).slice(2, 10), net: null, nets: [], connecting: false, hostAt: 0, stateAt: 0, lastHello: 0, lastPing: 0, netAt: 0, retryAt: 0, needHello: false, hostWasDown: false };
+  netConnect(); renderPlayer();
 }
-function dial() {
-  if (!P || !P.peer.open) return;
-  if (P.conn && P.conn.open) return;
-  P.lastDial = Date.now();
-  const c = P.peer.connect(PREFIX + P.code, { reliable: true });
-  P.conn = c;
-  c.on('open', () => { P.status = 'ok'; P.html = ''; c.send({ t: 'hello', token: myToken, name: P.name }); renderPlayer(); });
-  c.on('data', m => {
-    if (!m || m.t !== 'state') return;
-    const until = m.left > 0 ? Date.now() + m.left : 0, key = m.phase + m.round;
-    if (key !== P.key) { P.key = key; P.sel = null; m.until = until; }
-    else m.until = P.st && Math.abs((P.st.until || 0) - until) < 2000 ? P.st.until : until;
-    P.st = m; P.status = 'ok'; renderPlayer();
-  });
-  c.on('close', () => { if (P && P.conn === c) { P.status = 'reconnecting'; renderPlayer(); } });
-  c.on('error', () => {});
+function netConnect() {
+  if (!P || P.net || P.connecting) return;
+  P.connecting = true; let won = false;
+  P.nets = BROKERS.map(u => mq(u, P.cid, {
+    open: c => {
+      if (won || !P) { c.end(); return; }
+      won = true; P.net = c; P.connecting = false;
+      P.nets.forEach(n => { if (n !== c) n.end(); });
+      c.sub(TP + P.code + '/host'); c.sub(TP + P.code + '/dn/' + P.cid);
+      P.netAt = Date.now(); P.needHello = true; P.hostAt = 0; renderPlayer();
+    },
+    msg: (t, s) => playerRecv(t, s),
+    close: c => { if (P && P.net === c) { P.net = null; P.status = P.st ? 'reconnecting' : 'offline'; renderPlayer(); } }
+  }));
+}
+function playerRecv(t, s) {
+  if (!P) return;
+  if (t.endsWith('/host')) { P.hostAt = s === 'on' ? Date.now() : 0; return; }
+  let m; try { m = JSON.parse(s); } catch (e) { return; }
+  if (m && m.t === 'need') { P.needHello = true; return; }
+  if (!m || m.t !== 'state') return;
+  const until = m.left > 0 ? Date.now() + m.left : 0, key = m.phase + m.round;
+  if (key !== P.key) { P.key = key; P.sel = null; m.until = until; }
+  else m.until = P.st && Math.abs((P.st.until || 0) - until) < 2000 ? P.st.until : until;
+  P.st = m; P.stateAt = Date.now(); P.status = 'ok'; renderPlayer();
 }
 function playerWatchdog() {
-  if (!P || !P.peer || P.peer.destroyed) return;
-  if (P.peer.open && !(P.conn && P.conn.open) && Date.now() - P.lastDial > 4000) dial();
+  if (!P) return;
+  const now = Date.now();
+  if (!P.net) {
+    if (P.connecting) { if (P.nets.length && P.nets.every(n => n.dead)) { P.connecting = false; P.nets = []; P.retryAt = now + 2500; if (!P.st) { P.status = 'offline'; renderPlayer(); } } }
+    else if (now >= P.retryAt) netConnect();
+    return;
+  }
+  const hostUp = now - P.hostAt < 25000;
+  if (!hostUp) {
+    P.hostWasDown = true;
+    const st = P.st ? 'reconnecting' : (now - P.netAt > 6000 ? 'nohost' : 'connecting');
+    if (P.status !== st) { P.status = st; renderPlayer(); }
+    return;
+  }
+  if (P.hostWasDown) { P.hostWasDown = false; P.needHello = true; }
+  if (P.needHello || (!P.st && now - P.lastHello > 3000)) { P.needHello = false; P.lastHello = now; send({ t: 'hello', token: myToken, name: P.name }); }
+  if (now - P.lastPing > 5000) { P.lastPing = now; send({ t: 'ping' }); }
+  if (P.st && P.status !== 'ok') { P.status = 'ok'; renderPlayer(); }
 }
-function send(m) { if (P.conn && P.conn.open) P.conn.send(m); }
+function send(m) { if (P && P.net && P.net.up) P.net.pub(TP + P.code + '/up', JSON.stringify({ c: P.cid, m })); }
 function renderPlayer() {
   if (!P) return;
   const s = P.st;
