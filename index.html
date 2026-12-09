@@ -583,16 +583,15 @@ function playerWatchdog() {
     return;
   }
   const hostUp = now - P.hostAt < 25000;
-  if (!hostUp) {
-    P.hostWasDown = true;
-    const st = P.st ? 'reconnecting' : (now - P.netAt > 6000 ? 'nohost' : 'connecting');
+  if (P.st) {
+    if (!hostUp) { P.hostWasDown = true; if (P.status !== 'reconnecting') { P.status = 'reconnecting'; renderPlayer(); } }
+    else { if (P.hostWasDown) { P.hostWasDown = false; P.needHello = true; } if (P.status !== 'ok') { P.status = 'ok'; renderPlayer(); } }
+  } else {
+    const st = hostUp ? 'connecting' : (now - P.netAt > 12000 ? 'nohost' : 'connecting');
     if (P.status !== st) { P.status = st; renderPlayer(); }
-    return;
   }
-  if (P.hostWasDown) { P.hostWasDown = false; P.needHello = true; }
-  if (P.needHello || (!P.st && now - P.lastHello > 3000)) { P.needHello = false; P.lastHello = now; send({ t: 'hello', token: myToken, name: P.name }); }
+  if (P.needHello || (!P.st && now - P.lastHello > 2500)) { P.needHello = false; P.lastHello = now; send({ t: 'hello', token: myToken, name: P.name }); }
   if (now - P.lastPing > 5000) { P.lastPing = now; send({ t: 'ping' }); }
-  if (P.st && P.status !== 'ok') { P.status = 'ok'; renderPlayer(); }
 }
 function send(m) { if (P && P.net && P.net.up) P.net.pub(TP + P.code + '/up', JSON.stringify({ c: P.cid, m })); }
 function renderPlayer() {
