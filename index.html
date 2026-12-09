@@ -240,7 +240,7 @@ function mq(url, cid, h) {
     }
   };
   ws.onclose = ws.onerror = () => { if (c.dead) return; c.dead = true; c.up = false; clearInterval(pt); clearTimeout(ct); h.close(c); };
-  c.sub = t => raw(mpkt(0x82, cat(Uint8Array.of(0, 1), ms(t), Uint8Array.of(0))));
+  c.pid = 0; c.sub = t => { c.pid = c.pid % 65000 + 1; raw(mpkt(0x82, cat(Uint8Array.of(c.pid >> 8, c.pid & 255), ms(t), Uint8Array.of(0)))); };
   c.pub = (t, s, retain) => raw(mpkt(0x30 | (retain ? 1 : 0), cat(ms(t), te.encode(s))));
   c.end = () => { c.dead = true; c.up = false; clearInterval(pt); clearTimeout(ct); try { raw(Uint8Array.of(0xE0, 0)); ws.close(); } catch (e) {} };
   return c;
@@ -542,6 +542,7 @@ function renderHost() {
 let P = null;
 function joinGame(code, name) {
   if (!hasPeer()) return home('The game engine did not load. Refresh and try again.');
+  if (P) { try { (P.nets || []).forEach(n => n.end()); if (P.net) P.net.end(); } catch (e) {} P = null; }
   ls.set('cae-me', { code, name });
   history.replaceState(null, '', location.pathname + location.search + '#' + code);
   P = { code, name, status: 'connecting', st: null, sel: null, key: '', html: '', cid: 'p' + Math.random().toString(36).slice(2, 10), net: null, nets: [], connecting: false, hostAt: 0, stateAt: 0, lastHello: 0, lastPing: 0, netAt: 0, retryAt: 0, needHello: false, hostWasDown: false };
@@ -549,17 +550,17 @@ function joinGame(code, name) {
 }
 function netConnect() {
   if (!P || P.net || P.connecting) return;
-  P.connecting = true; let won = false;
+  P.connecting = true; let won = false; const me = P;
   P.nets = BROKERS.map(u => mq(u, P.cid, {
     open: c => {
-      if (won || !P) { c.end(); return; }
+      if (won || P !== me) { c.end(); return; }
       won = true; P.net = c; P.connecting = false;
       P.nets.forEach(n => { if (n !== c) n.end(); });
       c.sub(TP + P.code + '/host'); c.sub(TP + P.code + '/dn/' + P.cid);
       P.netAt = Date.now(); P.needHello = true; P.hostAt = 0; renderPlayer();
     },
-    msg: (t, s) => playerRecv(t, s),
-    close: c => { if (P && P.net === c) { P.net = null; P.status = P.st ? 'reconnecting' : 'offline'; renderPlayer(); } }
+    msg: (t, s) => { if (P === me) playerRecv(t, s); },
+    close: c => { if (P === me && P.net === c) { P.net = null; P.status = P.st ? 'reconnecting' : 'offline'; renderPlayer(); } }
   }));
 }
 function playerRecv(t, s) {
